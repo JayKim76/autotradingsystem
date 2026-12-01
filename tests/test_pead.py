@@ -94,6 +94,30 @@ def test_negative_sue_not_selected():
     assert bt.run(capital=10_000_000)["trades"] == []
 
 
+def test_assemble_events():
+    spec2 = importlib.util.spec_from_file_location(
+        "build_pead_dataset",
+        Path(__file__).parent.parent / "scripts" / "build_pead_dataset.py")
+    mod2 = importlib.util.module_from_spec(spec2)
+    spec2.loader.exec_module(mod2)
+    per_year = {
+        "cum_by_year": {
+            "2015": {"Q1": 100.0, "H1": 200.0, "Q3": 300.0, "FY": 400.0},
+            "2016": {"Q1": 150.0, "H1": 300.0, "Q3": 450.0, "FY": 600.0},
+        },
+        "filings_by_year": {
+            "2016": {"Q1": "20160510", "H1": "20160812", "Q3": "20161111", "FY": "20170310"},
+        },
+    }
+    cap = {"20160509": 10000.0, "20160811": 10000.0,
+           "20161110": 10000.0, "20170309": 10000.0}
+    events = mod2.assemble_events(per_year, cap)
+    assert len(events) == 4
+    # Q1: (150-100)/10000 = 0.005
+    assert events[0]["announce_date"] == "20160510"
+    assert abs(events[0]["sue"] - 0.005) < 1e-9
+
+
 def test_walk_forward_smoke():
     dates, bars = _setup(n=500)
     events = [PeadEvent(symbol="AAA", announce_date=dates[100 + 30 * k], sue=0.05)

@@ -72,6 +72,32 @@ def fetch_corp_codes(session, api_key: str) -> list[dict]:
     return corps
 
 
+def fetch_net_income_multi(session, api_key: str, corp_codes: list[str],
+                           year: int, reprt_code: str) -> dict[str, float]:
+    """다중회사 주요계정 조회 (fnlttMultiAcnt) — 100개사/호출로 당기순이익(누적) 수집.
+
+    반환: {corp_code: 누적 당기순이익}. 실패 시 빈 dict (호출자가 단건 경로로 폴백).
+    """
+    data = _get(session, f"{DART_BASE}/fnlttMultiAcnt.json", {
+        "crtfc_key": api_key, "corp_code": ",".join(corp_codes),
+        "bsns_year": str(year), "reprt_code": reprt_code,
+    })
+    if data.get("status") != "000":
+        return {}
+    out: dict[str, float] = {}
+    for row in data.get("list", []):
+        if "당기순이익" not in (row.get("account_nm") or ""):
+            continue
+        if row.get("sj_div") not in (None, "", "IS"):
+            continue
+        amount = (row.get("thstrm_amount") or "").replace(",", "")
+        try:
+            out[row["corp_code"]] = float(amount)
+        except (ValueError, KeyError):
+            continue
+    return out
+
+
 def fetch_net_income_cumulative(session, api_key: str, corp_code: str,
                                 year: int) -> dict[str, float]:
     """연도별 보고서 4종의 당기순이익(누적, 원). 연결 우선, 없으면 별도."""
@@ -155,27 +181,55 @@ def main() -> int:
     session = requests.Session()
     corps = fetch_corp_codes(session, api_key)
     print(f"상장사 {len(corps)}개. 재무·공시 수집 시작 (연도 {y0}~{y1})")
+    by_stock = {c["stock_code"]: c for c in corps}
 
-    # 회사 × 연도: 누적 순이익 + 접수일 캐시
-    raw: dict[str, dict[int, dict]] = {}
+    # 1) 재무: 다중회사 조회 (100개사/호출). 캐시된 회사는 건너뜀
+    fin_cache: dict[str, dict[int, dict[str, float]]] = {}
+    todo_corps = []
     for corp in corps:
         cache_file = cache_dir / f"{corp['stock_code']}.json"
         if cache_file.exists():
-            raw[corp["stock_code"]] = json.loads(cache_file.read_text(encoding="utf-8"))
-            continue
-        per_year: dict[int, dict] = {}
-        for year in range(y0, y1 + 1):
-            cum = fetch_net_income_cumulative(session, api_key, corp["corp_code"], year)
-            filings = fetch_filing_dates(session, api_key, corp["corp_code"], year)
-            if cum:
-                per_year[year] = {"cum": cum, "filings": filings}
-        raw[corp["stock_code"]] = per_year
-        cache_file.write_text(json.dumps(per_year, ensure_ascii=False), encoding="utf-8")
+            fin_cache[corp["stock_code"]] = json.loads(
+                cache_file.read_text(encoding="utf-8")).get("cum_by_year", {})
+        else:
+            todo_corps.append(corp)
+    print(f"재무 수집 대상 {len(todo_corps)}개사 (캐시 {len(corps) - len(todo_corps)}개사)")
+    for year in range(y0, y1 + 1):
+        for label, reprt_code in REPORT_CODES.items():
+            for i in range(0, len(todo_corps), 100):
+                chunk = todo_corps[i:i + 100]
+                got = fetch_net_income_multi(
+                    session, api_key, [c["corp_code"] for c in chunk], year, reprt_code)
+                for corp in chunk:
+                    if corp["corp_code"] in got:
+                        fin_cache.setdefault(corp["stock_code"], {}).setdefault(year, {})[label] \
+                            = got[corp["corp_code"]]
+                time.sleep(0.05)
+        print(f"  재무 {year}년 완료")
 
-    # 분기 단독값 + SUE (시가총액은 pykrx — PC에서 별도 단계로 채운다)
-    print("분기 변환 완료. 시가총액 결합은 pykrx 단계에서 수행합니다.")
-    print("다음: 일봉·시가총액 수집(PC, pykrx) 후 SUE를 계산해 "
-          f"{args.out}를 완성하세요. 원자료 캐시: {cache_dir}")
+    # 2) 공시 접수일: 회사별 조회 + 캐시 저장 (중단해도 이어서 가능)
+    for n, corp in enumerate(corps, 1):
+        cache_file = cache_dir / f"{corp['stock_code']}.json"
+        existing = {}
+        if cache_file.exists():
+            existing = json.loads(cache_file.read_text(encoding="utf-8"))
+            if "filings_by_year" in existing:
+                continue
+        filings_by_year: dict[int, dict] = {}
+        for year in range(y0, y1 + 1):
+            filings = fetch_filing_dates(session, api_key, corp["corp_code"], year)
+            if filings:
+                filings_by_year[year] = filings
+            time.sleep(0.05)
+        payload = {"cum_by_year": {str(y): v for y, v in
+                                   fin_cache.get(corp["stock_code"], {}).items()},
+                   "filings_by_year": {str(y): v for y, v in filings_by_year.items()}}
+        cache_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        if n % 200 == 0:
+            print(f"  공시 {n}/{len(corps)}개사 완료")
+
+    print("1단계 완료: 재무·공시 캐시 저장됨.")
+    print("다음: python scripts\\build_pead_dataset.py (pykrx 시총·일봉 → SUE·이벤트 조립)")
     _ = compute_sue  # SUE 공식은 src/pead.py 단일 출처
     return 0
 
