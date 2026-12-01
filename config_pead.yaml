@@ -1,0 +1,10 @@
+# PEAD 설정 (사전등록-PEAD.md 동결값 — 검증 후 변경 금지)
+pead:
+  events_path: "data/pead_events.csv"
+  top_quantile: 0.20
+  hold_days: 60
+  position_weight: 0.10
+  max_positions: 10
+  buy_cost_pct: 0.05
+  sell_cost_pct: 0.28
+  vol_window_days: 60
